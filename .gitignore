@@ -50,3 +50,9 @@ outputs/
 # Generated files
 *.tmp
 *.bak
+# Data and generated evaluation output
+data/
+data_eval/
+eval_set/
+.cache_16k/
+results/*/enhanced/

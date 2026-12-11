@@ -640,13 +640,17 @@ if __name__ == "__main__":
     err = (out - spec).abs().mean() / spec.abs().mean()
     print(f"relative deviation from identity at init: {err:.4f} (should be well under 0.1)")
 
-    # causality: changing the last frame must not alter any earlier frame.
-    spec2 = spec.clone()
-    spec2[:, :, -1] += 10.0
-    with torch.no_grad():
-        out2 = model(spec2)
-    print(f"causal (past frames unchanged): "
-          f"{torch.allclose(out[:, :, :-1], out2[:, :, :-1], atol=1e-5)}")
+    # causality: changing frame t must not alter any frame before t. Checked
+    # at several positions, not just the last frame, so a look-ahead hidden in
+    # padding (e.g. the decoder's transposed convs) would be caught.
+    ok = True
+    for t in (10, 50, 100):
+        spec2 = spec.clone()
+        spec2[:, :, t] += 10.0
+        with torch.no_grad():
+            out2 = model(spec2)
+        ok &= torch.allclose(out[:, :, :t], out2[:, :, :t], atol=1e-5)
+    print(f"causal (frames before a perturbation unchanged, t=10/50/100): {bool(ok)}")
 
     # scale invariance of the features: 20x louder input -> 20x louder output.
     with torch.no_grad():

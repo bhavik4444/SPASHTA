@@ -45,12 +45,27 @@ WHAT CHANGED AND WHY
    checkpointing, mixed precision, and validation bucketed by input SNR so you
    can see exactly where the model is failing instead of watching one number.
 
+6. HONEST VALIDATION AND RESUMABLE RUNS (Dec 2026)
+   - Data is split train/val/test with no shared audio (see dataset.py). The
+     old fallback put a TRAINING clip into validation for small corpora.
+   - The best checkpoint is chosen on a validation loss computed with FIXED
+     weights. Previously the silent-suppression weight ramped from 2 to 8
+     inside the validation loss too, so "val loss" at epoch 10 and epoch 60
+     measured different things and the "best" epoch was partly an artefact of
+     the schedule.
+   - Full resume (optimizer, EMA, scaler, schedule position, history) from
+     <out_dir>/train_state.pt, plus --time_budget_hours so a Kaggle session
+     saves cleanly before it is killed. Both published runs stopped before
+     their planned epoch count (100/120 and 131/150), most likely for this
+     reason.
+   - Optional reverb augmentation from <data_root>/rir/.
+
 Run it from the project root:
 
-    python train.py --data_root sample_data --epochs 120
-
-See the bottom of this file's docstring in the accompanying notes for a full
-recommended command.
+    python train.py --data_root sample_data --epochs 120          # tiny demo
+    python train.py --data_root data --epochs 100 --time_budget_hours 11 \
+        --p_reverb 0.3 --out_dir checkpoints/run1                  # real data
+    python train.py ... --resume checkpoints/run1/train_state.pt   # continue
 """
 import argparse
 import csv
@@ -447,9 +462,17 @@ def main():
     p.add_argument("--cache_dir", type=str, default=".cache_16k",
                    help="where the decoded/resampled 16 kHz mono cache is kept")
     p.add_argument("--rebuild_cache", action="store_true")
-    p.add_argument("--val_fraction", type=float, default=0.08,
-                   help="fraction of source FILES held out for validation, so "
-                        "validation speakers and noise recordings are unseen")
+    p.add_argument("--val_fraction", type=float, default=0.1,
+                   help="fraction held out for validation when the data has no "
+                        "train/val/test folders")
+    p.add_argument("--test_fraction", type=float, default=0.1,
+                   help="fraction held out for the final test (never used for "
+                        "model selection)")
+    p.add_argument("--split_mode", default="auto", choices=["auto", "dirs", "file", "time"],
+                   help="see dataset.py: dirs = official dataset splits, file = "
+                        "hash by file, time = cut every file in time (tiny corpora)")
+    p.add_argument("--group_by_parent", action="store_true",
+                   help="hash split by parent folder (e.g. one folder per speaker)")
     p.add_argument("--eval_root", type=str, default=None,
                    help="optional folder written by sound_mixer.py (mixed/, "
                         "target/, csvs/mix_log.csv) used as a fixed held-out set")
@@ -472,6 +495,10 @@ def main():
                    help="probability a noise source is placed as sparse bursts "
                         "rather than continuously")
     p.add_argument("--mix_rms", type=float, default=0.1)
+    p.add_argument("--p_reverb", type=float, default=0.0,
+                   help="probability of convolving speech with an RIR from "
+                        "<data_root>/rir/ (target keeps direct path + 50 ms)")
+    p.add_argument("--p_noise_reverb", type=float, default=0.0)
 
     # ---- model ----
     p.add_argument("--n_fft", type=int, default=512)
@@ -530,8 +557,22 @@ def main():
     # ---- bookkeeping ----
     p.add_argument("--out_dir", type=str, default="checkpoints")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--init_checkpoint", type=str, default=None)
+    p.add_argument("--init_checkpoint", type=str, default=None,
+                   help="start from these weights (fresh optimizer/schedule)")
+    p.add_argument("--resume", type=str, default=None,
+                   help="continue a run exactly from its train_state.pt")
+    p.add_argument("--time_budget_hours", type=float, default=0.0,
+                   help="stop cleanly (state saved) before this wall-clock budget "
+                        "is exceeded; 0 = no limit")
+    p.add_argument("--fit_epochs_to_budget", action="store_true",
+                   help="after epoch 1, shrink --epochs so the whole cosine LR "
+                        "schedule (and the curriculum/suppression ramps) fit "
+                        "inside --time_budget_hours instead of being cut off "
+                        "half-way at a high learning rate")
+    p.add_argument("--patience", type=int, default=0,
+                   help="early stop after this many epochs without a new best; 0 = off")
     args = p.parse_args()
+    t_start = time.time()
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -541,24 +582,56 @@ def main():
 
     # ------------------------------------------------------------- data ----
     print("\nPreparing data pools")
-    pools_tr, pools_va = prepare_pools(args.data_root, args.cache_dir,
-                                       args.sample_rate, args.val_fraction,
-                                       rebuild_cache=args.rebuild_cache)
+    pools = prepare_pools(args.data_root, args.cache_dir, args.sample_rate,
+                          args.val_fraction, args.test_fraction,
+                          split_mode=args.split_mode,
+                          group_by_parent=args.group_by_parent,
+                          rebuild_cache=args.rebuild_cache)
+    pools_tr, pools_va, pools_te = pools["train"], pools["val"], pools["test"]
+    leaky = [k for k, m in pools["mode"].items() if m == "time" and k != "rir"]
+    if leaky:
+        print(f"\nNOTE: {', '.join(leaky)} use a TIME split: validation shares "
+              f"speakers/recordings with training. Treat validation numbers as "
+              f"in-distribution, not as generalisation.")
 
     common = dict(sample_rate=args.sample_rate, segment_seconds=args.segment_seconds,
                   snr_min=args.snr_min_start, snr_max=args.snr_max,
                   hard_frac=args.hard_frac, hard_span=args.hard_span,
                   p_speech_only=args.p_speech_only, p_noise_only=args.p_noise_only,
-                  p_burst=args.p_burst, mix_rms=args.mix_rms)
+                  p_burst=args.p_burst, mix_rms=args.mix_rms,
+                  p_reverb=args.p_reverb, p_noise_reverb=args.p_noise_reverb)
 
     train_ds = DynamicMixDataset(pools_tr["clean"], pools_tr["noise"], pools_tr["bg"],
+                                 rir_files=pools_tr["rir"],
                                  length=args.steps_per_epoch * args.batch_size,
                                  deterministic=False, seed=args.seed, **common)
     val_common = dict(common)
     val_common["snr_min"] = args.snr_min          # validation always covers the full range
-    val_ds = DynamicMixDataset(pools_va["clean"], pools_va["noise"], pools_va["bg"],
+
+    def held_out(split_pools, split, kind):
+        """Held-out files for `kind`, falling back to training files (with a
+        loud warning) only when that split has none at all."""
+        if split_pools[kind]:
+            return split_pools[kind]
+        if pools_tr[kind] and kind != "rir":
+            print(f"WARNING: no {split} files for {kind}/; reusing TRAINING {kind} "
+                  f"files for {split}. {split} scores will be optimistic.")
+        return pools_tr[kind]
+
+    val_ds = DynamicMixDataset(held_out(pools_va, "val", "clean"),
+                               held_out(pools_va, "val", "noise"),
+                               held_out(pools_va, "val", "bg"),
+                               rir_files=held_out(pools_va, "val", "rir"),
                                length=args.val_items, deterministic=True,
                                seed=args.seed + 777, **val_common)
+    test_ds = None
+    if pools_te["clean"]:
+        test_ds = DynamicMixDataset(pools_te["clean"],
+                                    held_out(pools_te, "test", "noise"),
+                                    held_out(pools_te, "test", "bg"),
+                                    rir_files=held_out(pools_te, "test", "rir"),
+                                    length=args.val_items, deterministic=True,
+                                    seed=args.seed + 999, **val_common)
 
     # persistent_workers is off on purpose: the curriculum mutates the dataset's
     # snr_min between epochs, and workers only pick that up when they respawn.
@@ -566,7 +639,7 @@ def main():
                               num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
                               drop_last=True, persistent_workers=False)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
-                            num_workers=max(1, args.num_workers // 2),
+                            num_workers=(max(1, args.num_workers // 2) if args.num_workers > 0 else 0),
                             pin_memory=(device.type == "cuda"), drop_last=False)
 
     eval_loader = None
@@ -629,13 +702,13 @@ def main():
     ema = ModelEMA(model, args.ema_decay) if args.ema_decay > 0 else None
 
     steps_per_epoch = len(train_loader)
-    total_steps = steps_per_epoch * args.epochs
+    sched = {"total": steps_per_epoch * args.epochs}
     warmup_steps = int(args.warmup_epochs * steps_per_epoch)
 
     def sched_fn(step):
         if step < warmup_steps:
             return args.lr * (step + 1) / max(warmup_steps, 1)
-        prog = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+        prog = (step - warmup_steps) / max(sched["total"] - warmup_steps, 1)
         prog = min(max(prog, 0.0), 1.0)
         cos = 0.5 * (1 + math.cos(math.pi * prog))
         return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cos)
@@ -645,6 +718,9 @@ def main():
            "supp_active": args.supp_active, "supp_silent": args.supp_silent_start,
            "act_rel_db": args.act_rel_db, "clip": args.clip,
            "amp": amp_mode != "off", "amp_dtype": amp_dtype}
+    # validation always uses the END-of-schedule weights, so the number is
+    # comparable from epoch 1 to the last epoch and model selection is fair
+    val_cfg = dict(cfg, supp_silent=args.supp_silent_end)
 
     def build_config():
         return {"sample_rate": args.sample_rate, "n_fft": args.n_fft,
@@ -655,13 +731,73 @@ def main():
                 "mask_min": args.mask_min, "compress": args.power,
                 "mix_rms": args.mix_rms}
 
-    (out_dir / "run_args.json").write_text(json.dumps(vars(args), indent=2))
+    def make_eval_model():
+        if ema is None:
+            return model
+        m = GTCRN(sample_rate=args.sample_rate, n_fft=args.n_fft,
+                  tra_bands=args.tra_bands, base_channels=args.base_channels,
+                  n_dpgrnn=args.n_dpgrnn, dilations=tuple(args.dilations),
+                  df_order=args.df_order, df_bins=args.df_bins,
+                  mask_max=args.mask_max, mask_min=args.mask_min,
+                  compress=args.power).to(device)
+        m.load_state_dict(ema.state_dict())
+        return m
 
     best = float("inf")
+    best_epoch = 0
     history = []
     global_step = 0
+    start_epoch = 1
 
-    for epoch in range(1, args.epochs + 1):
+    if args.resume:
+        st = torch.load(args.resume, map_location=device)
+        model.load_state_dict(st["raw_state_dict"])
+        optimizer.load_state_dict(st["optimizer"])
+        if scaler is not None and st.get("scaler"):
+            scaler.load_state_dict(st["scaler"])
+        if ema is not None and st.get("ema"):
+            for k, v in st["ema"].items():
+                if k in ema.shadow:
+                    ema.shadow[k] = v.to(device).float()
+                else:
+                    ema.other[k] = v.to(device)
+        best, best_epoch = st["best"], st.get("best_epoch", 0)
+        history, global_step = st["history"], st["global_step"]
+        if args.fit_epochs_to_budget and "args" in st:
+            # keep the schedule the original run settled on
+            for k in ("epochs", "curriculum_epochs", "supp_ramp_epochs"):
+                setattr(args, k, st["args"][k])
+            sched["total"] = steps_per_epoch * args.epochs
+        start_epoch = st["epoch"] + 1
+        if "torch_rng" in st:
+            torch.set_rng_state(st["torch_rng"].cpu())
+        print(f"resumed {args.resume}: continuing at epoch {start_epoch} "
+              f"(best val {best:.4f} at epoch {best_epoch})")
+
+    (out_dir / "run_args.json").write_text(json.dumps(vars(args), indent=2))
+
+    def save_ckpt(path, epoch, val_loss):
+        torch.save({"model_state_dict": (ema.state_dict() if ema is not None
+                                         else model.state_dict()),
+                    "raw_state_dict": model.state_dict(),
+                    "epoch": epoch, "val_loss": val_loss, "config": build_config()},
+                   path)
+
+    def save_state(epoch):
+        tmp = out_dir / "train_state.pt.tmp"
+        torch.save({"raw_state_dict": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scaler": scaler.state_dict() if scaler is not None else None,
+                    "ema": ema.state_dict() if ema is not None else None,
+                    "epoch": epoch, "global_step": global_step, "best": best,
+                    "best_epoch": best_epoch, "history": history,
+                    "torch_rng": torch.get_rng_state(), "args": vars(args)}, tmp)
+        tmp.replace(out_dir / "train_state.pt")       # atomic: never half-written
+
+    epoch_times = []
+    stop_reason = "finished"
+    for epoch in range(start_epoch, args.epochs + 1):
+        t_epoch = time.time()
         # curriculum: widen the SNR range downward, then harden suppression
         if args.curriculum_epochs > 0:
             f = min(1.0, (epoch - 1) / max(args.curriculum_epochs, 1))
@@ -678,64 +814,97 @@ def main():
                                           scaler, ema, device, fw, cfg, sched_fn,
                                           global_step)
 
-        eval_model = model
-        if ema is not None:
-            eval_model = GTCRN(sample_rate=args.sample_rate, n_fft=args.n_fft,
-                               tra_bands=args.tra_bands, base_channels=args.base_channels,
-                               n_dpgrnn=args.n_dpgrnn, dilations=tuple(args.dilations),
-                               df_order=args.df_order, df_bins=args.df_bins,
-                               mask_max=args.mask_max, mask_min=args.mask_min,
-                               compress=args.power).to(device)
-            eval_model.load_state_dict(ema.state_dict())
-
-        va = evaluate(eval_model, val_loader, stft, mrstft, device, fw, cfg)
+        eval_model = make_eval_model()
+        va = evaluate(eval_model, val_loader, stft, mrstft, device, fw, val_cfg)
+        n_b = sum(v["n"] for v in va["buckets"].values())
+        mean_imp = sum(v["imp"] * v["n"] for v in va["buckets"].values()) / max(n_b, 1)
 
         bstr = "  ".join(f"{k}:{v['imp']:+.1f}dB(n{v['n']})"
                          for k, v in va["buckets"].items() if v["n"] > 0)
         print(f"  train {tr['total']:.4f} | val {va['total']:.4f} "
               f"(spec {va['spec']:.4f} snr {va['snr']:.3f} mr {va['mr']:.4f} "
               f"keep {va['keep']:.4f} res_sp {va['res_sp']:.4f} res_sil {va['res_sil']:.4f})")
-        print(f"  pause-time noise reduction: {va['sil_supp_db']:.1f} dB")
+        print(f"  pause-time noise reduction: {va['sil_supp_db']:.1f} dB | "
+              f"mean SI-SDR improvement {mean_imp:+.2f} dB")
         print(f"  SI-SDR improvement by input SNR: {bstr}")
 
         history.append({"epoch": epoch, "train": tr["total"], "val": va["total"],
-                        "sil_supp_db": va["sil_supp_db"],
+                        "val_sisdr_imp": mean_imp, "sil_supp_db": va["sil_supp_db"],
+                        "lr": sched_fn(global_step), "epoch_sec": time.time() - t_epoch,
                         **{f"val_{k}": va[k] for k in
                            ("spec", "snr", "mr", "keep", "res_sp", "res_sil")},
                         **{f"imp_{k}": v["imp"] for k, v in va["buckets"].items()}})
 
         if va["total"] < best:
-            best = va["total"]
-            torch.save({"model_state_dict": (ema.state_dict() if ema is not None
-                                             else model.state_dict()),
-                        "raw_state_dict": model.state_dict(),
-                        "epoch": epoch, "val_loss": best, "config": build_config()},
-                       out_dir / "best_model.pt")
+            best, best_epoch = va["total"], epoch
+            save_ckpt(out_dir / "best_model.pt", epoch, best)
             print(f"  -> new best (val {best:.4f}), checkpoint saved")
+        save_ckpt(out_dir / "last_model.pt", epoch, va["total"])
 
-        torch.save({"model_state_dict": (ema.state_dict() if ema is not None
-                                         else model.state_dict()),
-                    "raw_state_dict": model.state_dict(),
-                    "epoch": epoch, "val_loss": va["total"], "config": build_config()},
-                   out_dir / "last_model.pt")
-
-        keys = sorted({k for h in history for k in h})
+        keys = list(dict.fromkeys(k for h in history for k in h))
         with open(out_dir / "history.csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=keys)
             w.writeheader()
             w.writerows(history)
+        save_state(epoch)
 
-    print(f"\nDone. best val loss {best:.4f}. Checkpoints in {out_dir}/")
+        epoch_times.append(time.time() - t_epoch)
+        if (args.fit_epochs_to_budget and args.time_budget_hours > 0
+                and epoch == 1 and not args.resume):
+            left = args.time_budget_hours * 3600 - (time.time() - t_start)
+            fit = max(2, 1 + int(left / (1.1 * epoch_times[0])))
+            if fit < args.epochs:
+                old = args.epochs
+                args.epochs = fit
+                args.curriculum_epochs = min(args.curriculum_epochs, max(1, int(0.15 * fit)))
+                args.supp_ramp_epochs = min(args.supp_ramp_epochs, max(1, int(0.4 * fit)))
+                sched["total"] = steps_per_epoch * args.epochs
+                print(f"  fit_epochs_to_budget: epoch took {epoch_times[0] / 60:.1f} min -> "
+                      f"{old} epochs would not fit; schedule set to {fit} epochs "
+                      f"(curriculum {args.curriculum_epochs}, suppression ramp "
+                      f"{args.supp_ramp_epochs})")
+                (out_dir / "run_args.json").write_text(json.dumps(vars(args), indent=2))
+                save_state(epoch)
+        if epoch >= args.epochs:
+            break
+        if args.patience and epoch - best_epoch >= args.patience:
+            stop_reason = f"early stop: no new best for {args.patience} epochs"
+            break
+        if args.time_budget_hours > 0:
+            elapsed = time.time() - t_start
+            nxt = 1.15 * float(np.mean(epoch_times[-3:]))
+            if elapsed + nxt > args.time_budget_hours * 3600:
+                stop_reason = (f"time budget: {elapsed / 3600:.2f} h used, next epoch "
+                               f"would exceed {args.time_budget_hours} h. Resume with "
+                               f"--resume {out_dir / 'train_state.pt'}")
+                break
 
-    if eval_loader is not None:
+    print(f"\nStopped ({stop_reason}). Best val loss {best:.4f} at epoch {best_epoch}. "
+          f"Checkpoints in {out_dir}/")
+
+    def report(name, loader):
         ck = torch.load(out_dir / "best_model.pt", map_location=device)
         model.load_state_dict(ck["model_state_dict"])
-        ev = evaluate(model, eval_loader, stft, mrstft, device, fw, cfg)
+        ev = evaluate(model, loader, stft, mrstft, device, fw, val_cfg)
         bstr = "  ".join(f"{k}:{v['imp']:+.1f}dB(n{v['n']})"
                          for k, v in ev["buckets"].items() if v["n"] > 0)
-        print(f"Held-out pre-mixed set: loss {ev['total']:.4f} | "
-              f"pause-time reduction {ev['sil_supp_db']:.1f} dB")
+        print(f"{name}: loss {ev['total']:.4f} | pause-time reduction "
+              f"{ev['sil_supp_db']:.1f} dB")
         print(f"  SI-SDR improvement by input SNR: {bstr}")
+        return ev
+
+    if (out_dir / "best_model.pt").exists():
+        if test_ds is not None:
+            test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False,
+                                     num_workers=val_loader.num_workers)
+            ev = report("Test split (dynamic mixes, never used for selection)", test_loader)
+            (out_dir / "test_quick.json").write_text(json.dumps(
+                {"loss": ev["total"], "sil_supp_db": ev["sil_supp_db"],
+                 "buckets": ev["buckets"], "best_epoch": best_epoch}, indent=2))
+        if eval_loader is not None:
+            report("Held-out pre-mixed set", eval_loader)
+        print("For PESQ / STOI / per-condition tables run evaluate.py on a "
+              "sound_mixer.py test set.")
 
 
 if __name__ == "__main__":
