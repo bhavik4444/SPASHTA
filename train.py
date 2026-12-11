@@ -72,6 +72,7 @@ import csv
 import json
 import math
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -430,7 +431,10 @@ def evaluate(model, loader, stft, mrstft, device, fw, cfg):
             out_sdr = si_sdr(pred_wav, clean_wav)
             in_sdr = si_sdr(noisy_wav, clean_wav)
             for i in range(noisy_wav.shape[0]):
-                if not bool(valid[i]):
+                # speech-only items: the input already equals the target, so its
+                # SI-SDR sits at the eps ceiling (~100 dB) and the "improvement"
+                # would be about -97 dB. They are covered by the keep loss.
+                if not bool(valid[i]) or float(in_sdr[i]) > 60.0:
                     continue
                 s = float(snr[i])
                 for lo, hi, name in SNR_BUCKETS:
@@ -447,6 +451,44 @@ def evaluate(model, loader, stft, mrstft, device, fw, cfg):
                           "imp": v["imp"] / max(v["n"], 1),
                           "n": v["n"]} for k, v in buckets.items()}
     return out
+
+
+def merge_resume_args(saved, args, explicit):
+    """Make `args` continue the run described by `saved` (train_state.pt "args").
+
+    saved    -- dict of the original run's settings
+    args     -- argparse.Namespace for this invocation; modify it in place
+    explicit -- set of dest names the user actually typed on this command line
+
+    Returns the set of names whose value this invocation takes from the command
+    line instead of from `saved` (printed so the log shows what changed).
+    """
+    # Settings that describe the machine/session rather than the experiment.
+    # A resume may change these (e.g. a new Kaggle session with new paths).
+    session = {"resume", "data_root", "cache_dir", "rebuild_cache", "out_dir",
+               "eval_root", "num_workers", "amp", "time_budget_hours",
+               "patience", "init_checkpoint"}
+    # Settings a resume may deliberately extend; logged as overrides.
+    extendable = {"epochs"}
+    changed = set()
+    for k, v in saved.items():
+        if not hasattr(args, k):
+            continue                      # option removed since the run started
+        mine = getattr(args, k)
+        if k in explicit and (k in session or k in extendable):
+            if mine != v and k != "resume":
+                changed.add(k)
+            continue
+        if k in explicit and mine != v:
+            # Architecture, splits, mixing and loss define the experiment; a
+            # silent change would either crash load_state_dict or quietly
+            # train a different model under the old run's name.
+            raise SystemExit(f"--{k}={mine} conflicts with the resumed run "
+                             f"({k}={v}). Start a new run, or use "
+                             f"--init_checkpoint to fine-tune from its weights.")
+        if k != "resume":
+            setattr(args, k, v)
+    return changed
 
 
 # ===========================================================================
@@ -573,6 +615,18 @@ def main():
                    help="early stop after this many epochs without a new best; 0 = off")
     args = p.parse_args()
     t_start = time.time()
+
+    resume_state = None
+    if args.resume:
+        # Rebuild the original run's configuration before anything (data pools,
+        # model shape, schedule) is derived from args.
+        resume_state = torch.load(args.resume, map_location="cpu")
+        typed = {tok.split("=", 1)[0] for tok in sys.argv[1:] if tok.startswith("--")}
+        explicit = {a.dest for a in p._actions if typed & set(a.option_strings)}
+        changed = merge_resume_args(resume_state.get("args", {}), args, explicit)
+        if changed:
+            print("resume: overriding saved settings: " +
+                  ", ".join(f"{k}={getattr(args, k)}" for k in sorted(changed)))
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -750,7 +804,7 @@ def main():
     start_epoch = 1
 
     if args.resume:
-        st = torch.load(args.resume, map_location=device)
+        st = resume_state
         model.load_state_dict(st["raw_state_dict"])
         optimizer.load_state_dict(st["optimizer"])
         if scaler is not None and st.get("scaler"):
@@ -763,11 +817,6 @@ def main():
                     ema.other[k] = v.to(device)
         best, best_epoch = st["best"], st.get("best_epoch", 0)
         history, global_step = st["history"], st["global_step"]
-        if args.fit_epochs_to_budget and "args" in st:
-            # keep the schedule the original run settled on
-            for k in ("epochs", "curriculum_epochs", "supp_ramp_epochs"):
-                setattr(args, k, st["args"][k])
-            sched["total"] = steps_per_epoch * args.epochs
         start_epoch = st["epoch"] + 1
         if "torch_rng" in st:
             torch.set_rng_state(st["torch_rng"].cpu())

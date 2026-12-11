@@ -123,8 +123,12 @@ cmd = (f"python train.py --data_root {DATA} --cache_dir {CACHE} --out_dir {RUN} 
        f"--snr_min -15 --snr_max 20 --curriculum_epochs 15 --supp_ramp_epochs 50 "
        f"--time_budget_hours {TRAIN_HOURS_BUDGET} --fit_epochs_to_budget --patience 40")
 if RESUME_FROM:
+    # A resume restores architecture, mixing, loss and the (budget-fitted)
+    # schedule from train_state.pt; only machine/session settings are passed.
     os.makedirs(RUN, exist_ok=True)
-    cmd += f" --resume {RESUME_FROM}"
+    cmd = (f"python train.py --resume {RESUME_FROM} --data_root {DATA} --cache_dir {CACHE} "
+           f"--out_dir {RUN} --num_workers {os.cpu_count()} "
+           f"--time_budget_hours {TRAIN_HOURS_BUDGET}")
 print(cmd)
 !{cmd} 2>&1 | grep -v "^    step"
 !tail -3 {RUN}/history.csv | cut -c1-120"""))
@@ -190,6 +194,8 @@ shutil.make_archive(out, "zip", out)
 print("download:", out + ".zip")
 !du -sh {out}.zip"""))
 
+for i, c in enumerate(cells):
+    c["id"] = f"cell-{i:02d}"     # stable ids, so rebuilding gives a clean diff
 nb = nbf.v4.new_notebook(cells=cells, metadata={
     "kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"},
     "language_info": {"name": "python"},
