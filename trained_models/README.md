@@ -11,6 +11,16 @@ This folder contains the two trained SPASHTA model variants.
 
 Both variants use the causal GTCRN-DF architecture implemented in `model.py`.
 
+## What these checkpoints were trained on (read this first)
+
+- **Data:** only the bundled `sample_data/`: 5 speech clips (5.3 minutes in total), 4 gunfire/grenade recordings (26 s) and 2 background recordings (12 s), mixed on the fly.
+- **Validation was not held out.** The old split code fell back to "validation = one training file" for corpora this small, so `history.csv` validation figures and the old README's PESQ/STOI table were computed on training audio. Re-measured numbers, labelled as in-distribution: [`../results/legacy_in_distribution/`](../results/legacy_in_distribution/).
+- **Runs ended early:** `model_lite` stopped at epoch 100 of 120 and `model_high` at 131 of 150 (see `history.csv`), so neither finished its cosine learning-rate schedule.
+- **Validation loss is not comparable across epochs** in these histories: the silent-suppression weight ramped inside the validation loss too. Fixed in the current `train.py`.
+- **Deployed:** `embedded/main/gtcrn_int8.bin` is the INT8 export of `model_lite/best_model.pt` (re-exporting reproduces it byte for byte).
+
+Treat both as demonstrations that the architecture can learn this task, not as models validated on unseen speakers or noise. Retrain with `notebooks/spashta_kaggle_train.ipynb` for that.
+
 ## Training & Data Configuration
 
 | Parameter | model_lite | model_high |

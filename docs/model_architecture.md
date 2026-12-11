@@ -367,11 +367,7 @@ with torch.no_grad():
     enhanced = model(spec)              # same shape as the input
 ```
 
-To train (from the project root):
-
-```bash
-python train.py --data_root sample_data --epochs 120
-```
+To train (from the project root), see the main README: `sample_data` is a 5-minute demo corpus; real training uses `scripts/prepare_data.py` or the Kaggle notebook in `notebooks/`.
 
 ---
 
@@ -382,7 +378,7 @@ Running `python model.py` executes three checks that verify the design claims ab
 | Test | What it verifies |
 |---|---|
 | **Identity at initialisation** | An untrained model passes the input through almost unchanged (relative deviation should be well under 0.1) |
-| **Causality** | Changing the last frame does not alter any earlier frame |
+| **Causality** | Perturbing frame t (t = 10, 50, 100) does not alter any frame before t |
 | **Level invariance** | A 20× louder input produces a 20× louder output (small relative error) |
 
 ---
