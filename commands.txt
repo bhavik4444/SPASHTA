@@ -1,2 +1,27 @@
+# Enhance the demo clips
 python infer.py --checkpoint trained_models/model_high/best_model.pt --input examples/normal/noisy.wav --output examples/normal/cleaned.wav
 python infer.py --checkpoint trained_models/model_high/best_model.pt --input examples/extreme/noisy.wav --output examples/extreme/cleaned.wav
+
+# Model self-tests (identity init, causality, level invariance)
+python model.py
+
+# Data from public datasets (LibriSpeech, FSD50K subset, OpenSLR-28 RIRs)
+python scripts/prepare_data.py --out data
+
+# Train (resumable, time-boxed)
+python train.py --data_root data --out_dir checkpoints/run1 --p_reverb 0.3 --time_budget_hours 10 --fit_epochs_to_budget
+python train.py --data_root data --out_dir checkpoints/run1 --p_reverb 0.3 --resume checkpoints/run1/train_state.pt
+
+# Fixed test set from the test split, then evaluate
+python sound_mixer.py --data_root data --out_root data_eval/test --p_reverb 0.25
+python evaluate.py --eval_root data_eval/test --out results/run1 --checkpoints checkpoints/run1/best_model.pt trained_models/model_high/best_model.pt
+
+# Real recordings, no reference (DNSMOS)
+python evaluate.py --real_dir my_recordings --out results/real --checkpoints checkpoints/run1/best_model.pt
+
+# INT8 export + verification for the ESP32-S3
+python quantization/export_int8.py --checkpoint checkpoints/run1/best_model.pt --repo . --out embedded/main/gtcrn_int8.bin
+python quantization/verify_export.py --checkpoint checkpoints/run1/best_model.pt --blob embedded/main/gtcrn_int8.bin --repo . --eval_root data_eval/test
+
+# Regenerate the Kaggle notebook after editing notebooks/build_notebook.py
+python notebooks/build_notebook.py
