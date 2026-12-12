@@ -745,8 +745,12 @@ def main():
          {"params": no_decay, "weight_decay": 0.0}], lr=args.lr, betas=(0.9, 0.98))
 
     if args.amp == "auto":
-        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-        amp_mode = "bf16" if use_bf16 else ("fp16" if device.type == "cuda" else "off")
+        # bf16 only where it is native (Ampere+, sm_80). On a T4/P100,
+        # is_bf16_supported() is True through emulation, which only adds cast
+        # kernels; the model is too small for fp16 to pay for its NaN risk.
+        native_bf16 = (device.type == "cuda"
+                       and torch.cuda.get_device_capability(device)[0] >= 8)
+        amp_mode = "bf16" if native_bf16 else "off"
     else:
         amp_mode = args.amp
     amp_dtype = torch.bfloat16 if amp_mode == "bf16" else torch.float16

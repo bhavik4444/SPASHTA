@@ -56,3 +56,4 @@ data_eval/
 eval_set/
 .cache_16k/
 results/*/enhanced/
+kaggle_upload/

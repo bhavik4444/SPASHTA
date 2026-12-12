@@ -23,5 +23,17 @@ python evaluate.py --real_dir my_recordings --out results/real --checkpoints che
 python quantization/export_int8.py --checkpoint checkpoints/run1/best_model.pt --repo . --out embedded/main/gtcrn_int8.bin
 python quantization/verify_export.py --checkpoint checkpoints/run1/best_model.pt --blob embedded/main/gtcrn_int8.bin --repo . --eval_root data_eval/test
 
+# Run the notebook on Kaggle from here (token in ~/.kaggle/access_token); uploads the working tree as a private dataset
+python notebooks/kaggle_push.py --model lite --quick
+python notebooks/kaggle_push.py --model lite
+kaggle kernels status <user>/spashta-train-lite
+kaggle kernels output <user>/spashta-train-lite -p prev_run --file-pattern '^(new_model|results)/'
+# Continue a run that stopped early (uploads prev_run/new_model/train_state.pt as <user>/spashta-resume)
+python notebooks/kaggle_push.py --model lite --resume_dir prev_run
+
+# Enhance with the new model / flash its INT8 blob
+python infer.py --checkpoint trained_models/model_lite_v2/best_model.pt --input examples/extreme/noisy.wav --output out/clean.wav
+cp trained_models/model_lite_v2/gtcrn_int8.bin embedded/main/gtcrn_int8.bin
+
 # Regenerate the Kaggle notebook after editing notebooks/build_notebook.py
 python notebooks/build_notebook.py
